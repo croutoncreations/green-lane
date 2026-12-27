@@ -26,6 +26,10 @@ on:
       runs_on:
         type: string
         default: ubuntu-latest
+      evaluate_stale:
+        description: Evaluate PRs behind the default branch in shadow mode (still marked would_not_merge, lists ready_after_refresh candidates)
+        type: boolean
+        default: false
     secrets:
       access_audit_token:
         description: Fine-grained PAT with Metadata read; needed when the policy sets allowed_writers
@@ -80,6 +84,7 @@ jobs:
           MODE: shadow
           GITHUB_TOKEN: ${{ github.token }}
           GREEN_LANE_LIVE_ENABLED: ${{ vars.GREEN_LANE_LIVE_ENABLED }}
+          GREEN_LANE_EVALUATE_STALE: ${{ inputs.evaluate_stale }}
           GREEN_LANE_WORKFLOW_FILE: ${{ inputs.workflow_file }}
           GREEN_LANE_ACCESS_AUDIT_TOKEN: ${{ secrets.access_audit_token }}
         run: '"$RUNNER_TEMP/green-lane" "$MODE"'
