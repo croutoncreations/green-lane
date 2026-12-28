@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -189,6 +190,14 @@ func evaluateAndMaybeMerge(ctx context.Context, mode string, getenv env, gh *Git
 		result greenlane.EvaluationResult
 	}
 	var eligible []candidate
+	var stalePRs []listedPR
+	evaluateStale := mode == "shadow" && getenv("GREEN_LANE_EVALUATE_STALE") == "true"
+	maxStaleEvals := 25
+	if raw := strings.TrimSpace(getenv("GREEN_LANE_MAX_STALE_EVALS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			maxStaleEvals = n
+		}
+	}
 	for _, listed := range prs {
 		switch {
 		case listed.Draft:
@@ -208,9 +217,12 @@ func evaluateAndMaybeMerge(ctx context.Context, mode string, getenv env, gh *Git
 		if err != nil {
 			return err
 		}
-		evaluateStale := mode == "shadow" && getenv("GREEN_LANE_EVALUATE_STALE") == "true"
-		if !current && !evaluateStale {
-			report.Skipped = append(report.Skipped, Skipped{PR: listed.Number, Reason: "needs_main_refresh", Head: listed.HeadSHA})
+		if !current {
+			if evaluateStale {
+				stalePRs = append(stalePRs, listed)
+			} else {
+				report.Skipped = append(report.Skipped, Skipped{PR: listed.Number, Reason: "needs_main_refresh", Head: listed.HeadSHA})
+			}
 			continue
 		}
 		result, err := gh.evaluate(ctx, evaluator, listed.Number, listed.HeadSHA)
@@ -223,7 +235,31 @@ func evaluateAndMaybeMerge(ctx context.Context, mode string, getenv env, gh *Git
 			report.Errors = append(report.Errors, fmt.Sprintf("PR #%d: %v", listed.Number, err))
 			continue
 		}
-		if !current {
+		report.Evaluations = append(report.Evaluations, result)
+		if result.Verdict == greenlane.VerdictWouldMerge && allRulesPass(result) {
+			eligible = append(eligible, candidate{listed, result})
+		}
+	}
+	if evaluateStale && len(stalePRs) > 0 {
+		// Evaluate newest stale PRs first up to maxStaleEvals so large
+		// backlogs finish well within the workflow timeout.
+		sort.Slice(stalePRs, func(i, j int) bool { return stalePRs[i].Number > stalePRs[j].Number })
+		evaluated := 0
+		for _, listed := range stalePRs {
+			if evaluated >= maxStaleEvals {
+				report.Skipped = append(report.Skipped, Skipped{PR: listed.Number, Reason: "stale_eval_budget_reached", Head: listed.HeadSHA})
+				continue
+			}
+			evaluated++
+			result, err := gh.evaluate(ctx, evaluator, listed.Number, listed.HeadSHA)
+			if err != nil {
+				var apiErr *APIError
+				if errors.As(err, &apiErr) {
+					return fmt.Errorf("PR #%d: %w", listed.Number, err)
+				}
+				report.Errors = append(report.Errors, fmt.Sprintf("PR #%d: %v", listed.Number, err))
+				continue
+			}
 			if result.Verdict == greenlane.VerdictWouldMerge && allRulesPass(result) {
 				report.ReadyAfterRefresh = append(report.ReadyAfterRefresh, listed.Number)
 			}
@@ -235,10 +271,7 @@ func evaluateAndMaybeMerge(ctx context.Context, mode string, getenv env, gh *Git
 				Message: "PR is behind default branch; needs refresh before live merge",
 			})
 			result.Summary = "PR is behind default branch; needs refresh before live merge"
-		}
-		report.Evaluations = append(report.Evaluations, result)
-		if current && result.Verdict == greenlane.VerdictWouldMerge && allRulesPass(result) {
-			eligible = append(eligible, candidate{listed, result})
+			report.Evaluations = append(report.Evaluations, result)
 		}
 	}
 	sort.Ints(report.ReadyAfterRefresh)
