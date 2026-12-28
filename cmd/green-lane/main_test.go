@@ -341,6 +341,17 @@ func TestShadowEvaluateStale(t *testing.T) {
 		}
 	}
 
+	// Budget cap evaluates newest stale PRs first and skips the rest cleanly.
+	cappedFake := newFake()
+	cappedFake.behindHead = true
+	cr, err := runFake(t, cappedFake, "shadow", map[string]string{
+		"GREEN_LANE_EVALUATE_STALE":  "true",
+		"GREEN_LANE_MAX_STALE_EVALS": "1",
+	})
+	if err != nil || len(cr.Evaluations) != 1 || cr.Evaluations[0].PRNumber != 2 || len(cr.Skipped) != 1 || cr.Skipped[0].PR != 1 || cr.Skipped[0].Reason != "stale_eval_budget_reached" {
+		t.Fatalf("budget cap failed: err=%v evals=%+v skipped=%+v", err, cr.Evaluations, cr.Skipped)
+	}
+
 	// Live mode ignores GREEN_LANE_EVALUATE_STALE and never merges a stale PR.
 	liveFake := newFake()
 	liveFake.behindHead = true
