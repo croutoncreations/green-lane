@@ -28,6 +28,7 @@ type fakeGitHub struct {
 	mu            sync.Mutex
 	prs           []int
 	behind        map[int]bool
+	behindHead    bool
 	merges        []string
 	dispatches    int
 	workflowState string
@@ -85,7 +86,7 @@ func (f *fakeGitHub) serve(t *testing.T) *httptest.Server {
 			send(rows)
 		case strings.HasPrefix(p, "/repos/owner/repo/compare/"):
 			behind := 0
-			if strings.HasSuffix(p, strings.Repeat("b", 40)) {
+			if f.behindHead || strings.HasSuffix(p, strings.Repeat("b", 40)) {
 				behind = 1
 			}
 			send(map[string]any{"status": "ahead", "behind_by": behind, "merge_base_commit": map[string]any{"sha": tip}})
@@ -318,5 +319,33 @@ func TestWriterAuditPassesForAllowedWriters(t *testing.T) {
 	r, err := runFake(t, f, "live", nil)
 	if err != nil || r.State != "merged" || len(r.WriterSnapshots) != 2 {
 		t.Fatalf("err=%v state=%s snapshots=%d", err, r.State, len(r.WriterSnapshots))
+	}
+}
+
+func TestShadowEvaluateStale(t *testing.T) {
+	f := newFake()
+	f.behindHead = true
+
+	// Shadow with GREEN_LANE_EVALUATE_STALE=true evaluates behind-main PRs,
+	// marks them would_not_merge, and reports otherwise-ready PRs in ReadyAfterRefresh.
+	r, err := runFake(t, f, "shadow", map[string]string{"GREEN_LANE_EVALUATE_STALE": "true"})
+	if err != nil || r.State != "shadow" || len(r.Evaluations) != 2 || len(r.Skipped) != 0 {
+		t.Fatalf("err=%v state=%s evals=%d skipped=%d", err, r.State, len(r.Evaluations), len(r.Skipped))
+	}
+	if len(r.ReadyAfterRefresh) != 2 || r.ReadyAfterRefresh[0] != 1 || r.ReadyAfterRefresh[1] != 2 {
+		t.Fatalf("ready_after_refresh=%v want [1 2]", r.ReadyAfterRefresh)
+	}
+	for _, ev := range r.Evaluations {
+		if ev.Verdict != "would_not_merge" || ev.AdvisoryCandidate {
+			t.Fatalf("stale PR %d must not be would_merge: %+v", ev.PRNumber, ev)
+		}
+	}
+
+	// Live mode ignores GREEN_LANE_EVALUATE_STALE and never merges a stale PR.
+	liveFake := newFake()
+	liveFake.behindHead = true
+	lr, err := runFake(t, liveFake, "live", map[string]string{"GREEN_LANE_EVALUATE_STALE": "true"})
+	if err != nil || lr.State != "deferred" || len(liveFake.merges) != 0 || len(lr.Skipped) != 2 {
+		t.Fatalf("live mode must skip stale PRs: err=%v state=%s merges=%v skipped=%v", err, lr.State, liveFake.merges, lr.Skipped)
 	}
 }

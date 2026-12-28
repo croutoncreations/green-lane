@@ -45,19 +45,20 @@ func main() {
 
 // Report is the run artifact. It never contains tokens.
 type Report struct {
-	Mode            string                       `json:"mode"`
-	Repository      string                       `json:"repository"`
-	MainTip         string                       `json:"main_tip"`
-	PolicySHA       string                       `json:"policy_blob_sha"`
-	State           string                       `json:"state"`
-	Reason          string                       `json:"reason"`
-	TransientError  string                       `json:"transient_error,omitempty"`
-	Evaluations     []greenlane.EvaluationResult `json:"evaluations"`
-	Skipped         []Skipped                    `json:"skipped"`
-	Errors          []string                     `json:"errors,omitempty"`
-	Attempt         *Attempt                     `json:"attempt,omitempty"`
-	MergedCommit    string                       `json:"merged_commit,omitempty"`
-	WriterSnapshots [][]Writer                   `json:"writer_snapshots,omitempty"`
+	Mode              string                       `json:"mode"`
+	Repository        string                       `json:"repository"`
+	MainTip           string                       `json:"main_tip"`
+	PolicySHA         string                       `json:"policy_blob_sha"`
+	State             string                       `json:"state"`
+	Reason            string                       `json:"reason"`
+	TransientError    string                       `json:"transient_error,omitempty"`
+	Evaluations       []greenlane.EvaluationResult `json:"evaluations"`
+	ReadyAfterRefresh []int                        `json:"ready_after_refresh,omitempty"`
+	Skipped           []Skipped                    `json:"skipped"`
+	Errors            []string                     `json:"errors,omitempty"`
+	Attempt           *Attempt                     `json:"attempt,omitempty"`
+	MergedCommit      string                       `json:"merged_commit,omitempty"`
+	WriterSnapshots   [][]Writer                   `json:"writer_snapshots,omitempty"`
 }
 
 type Skipped struct {
@@ -102,6 +103,9 @@ func writeSummary(f *os.File, r *Report) {
 	}
 	for _, s := range r.Skipped {
 		fmt.Fprintf(f, "| #%d | skipped | %s |\n", s.PR, s.Reason)
+	}
+	if len(r.ReadyAfterRefresh) > 0 {
+		fmt.Fprintf(f, "\nReady after branch refresh: %v\n", r.ReadyAfterRefresh)
 	}
 	for _, e := range r.Errors {
 		fmt.Fprintf(f, "\n- error: %s\n", e)
@@ -204,7 +208,8 @@ func evaluateAndMaybeMerge(ctx context.Context, mode string, getenv env, gh *Git
 		if err != nil {
 			return err
 		}
-		if !current {
+		evaluateStale := mode == "shadow" && getenv("GREEN_LANE_EVALUATE_STALE") == "true"
+		if !current && !evaluateStale {
 			report.Skipped = append(report.Skipped, Skipped{PR: listed.Number, Reason: "needs_main_refresh", Head: listed.HeadSHA})
 			continue
 		}
@@ -218,16 +223,34 @@ func evaluateAndMaybeMerge(ctx context.Context, mode string, getenv env, gh *Git
 			report.Errors = append(report.Errors, fmt.Sprintf("PR #%d: %v", listed.Number, err))
 			continue
 		}
+		if !current {
+			if result.Verdict == greenlane.VerdictWouldMerge && allRulesPass(result) {
+				report.ReadyAfterRefresh = append(report.ReadyAfterRefresh, listed.Number)
+			}
+			result.Verdict = greenlane.VerdictWouldNotMerge
+			result.AdvisoryCandidate = false
+			result.Rules = append(result.Rules, greenlane.RuleResult{
+				Name:    "Main Currency",
+				Pass:    false,
+				Message: "PR is behind default branch; needs refresh before live merge",
+			})
+			result.Summary = "PR is behind default branch; needs refresh before live merge"
+		}
 		report.Evaluations = append(report.Evaluations, result)
-		if result.Verdict == greenlane.VerdictWouldMerge && allRulesPass(result) {
+		if current && result.Verdict == greenlane.VerdictWouldMerge && allRulesPass(result) {
 			eligible = append(eligible, candidate{listed, result})
 		}
 	}
+	sort.Ints(report.ReadyAfterRefresh)
 	sort.Slice(eligible, func(i, j int) bool { return eligible[i].pr.Number < eligible[j].pr.Number })
 
 	if mode == "shadow" {
 		report.State = "shadow"
-		report.Reason = fmt.Sprintf("%d of %d open PRs would merge; shadow mode never merges", len(eligible), len(prs))
+		if len(report.ReadyAfterRefresh) > 0 {
+			report.Reason = fmt.Sprintf("%d of %d open PRs would merge (%d more ready after refresh); shadow mode never merges", len(eligible), len(prs), len(report.ReadyAfterRefresh))
+		} else {
+			report.Reason = fmt.Sprintf("%d of %d open PRs would merge; shadow mode never merges", len(eligible), len(prs))
+		}
 		return nil
 	}
 	if getenv("GREEN_LANE_LIVE_ENABLED") != "true" {
